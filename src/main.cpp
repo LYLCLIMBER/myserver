@@ -61,6 +61,32 @@ void log_callback(enum ggml_log_level level, const char* text, void* /* user_dat
   }
 }
 
+std::optional<std::string> apply_chat_template(const llama_model* model, const std::string& prompt)
+{
+  const char* tmpl {llama_model_chat_template(model, nullptr)};
+  if (tmpl == nullptr) {
+    std::cerr << __func__ << ": error: 获取模板失败\n";
+    return std::nullopt;
+  }
+  const llama_chat_message msg {.role = "user", .content = prompt.data()};
+  const int32_t n_prompt {llama_chat_apply_template(tmpl, &msg, 1, true, nullptr, 0)};
+  if (n_prompt < 0) {
+    std::cerr << __func__ << ": error: 模板无效\n";
+    return std::nullopt;
+  } else if (n_prompt == 0) {
+    std::cerr << __func__ << ": error: 应用模板后为空\n";
+    return std::nullopt;
+  }
+
+  std::string ret {};
+  ret.resize(static_cast<size_t>(n_prompt));
+  if (llama_chat_apply_template(tmpl, &msg, 1, true, ret.data(), n_prompt) != n_prompt) {
+    std::cerr << __func__ << ": error: 应用模板失败\n";
+    return std::nullopt;
+  }
+  return ret;
+}
+
 std::optional<std::vector<llama_token>> tokenize(const llama_vocab* vocab, std::string_view text)
 {
   // 获取 text tokenize 后的长度
@@ -285,9 +311,18 @@ int main(int argc, char* argv[])
     return 1;
   }
 
+  // 应用聊天模板
+  auto prompt_opt {apply_chat_template(model, config.prompt)};
+  if (!prompt_opt) {
+    llama_model_free(model);
+    llama_backend_free();
+    return 1;
+  }
+  const std::string prompt {*prompt_opt};
+
   // 分词
   const auto* vocab {llama_model_get_vocab(model)};
-  const auto tokenize_result {tokenize(vocab, config.prompt)};
+  const auto tokenize_result {tokenize(vocab, prompt)};
   if (!tokenize_result) {
     llama_model_free(model);
     llama_backend_free();
@@ -338,7 +373,11 @@ int main(int argc, char* argv[])
   auto sparams {llama_sampler_chain_default_params()};
   sparams.no_perf = false;
   auto* smpl {llama_sampler_chain_init(sparams)};
-  llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+  const int32_t n_vacal = llama_vocab_n_tokens(vocab);
+  llama_sampler_chain_add(smpl, llama_sampler_init_penalties(n_vacal, 64, 1.05f, 0.0f, 0.0f));
+  llama_sampler_chain_add(smpl, llama_sampler_init_min_p(0.05f, 1));
+  llama_sampler_chain_add(smpl, llama_sampler_init_temp(0.8f));
+  llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
   // 准备第一个 batch 输入
   llama_batch_ext* batch {llama_batch_ext_init(ctx)};
