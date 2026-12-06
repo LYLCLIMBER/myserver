@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <span>
 #include <charconv>
+#include <llama-cpp.h>
 
 // 防止 ASAN 检查 cuda 报错
 #if defined(__SANITIZE_ADDRESS__)
@@ -27,6 +28,22 @@ struct Config {
   std::string prompt {"你好"};
   int ngl {99};
   int n_predict {32};
+};
+
+class LlamaBackendGuard {
+public:
+  LlamaBackendGuard()
+  {
+    llama_backend_init();
+  }
+  // 禁用拷贝构造
+  LlamaBackendGuard(const LlamaBackendGuard&) = delete;
+  // 禁用拷贝赋值
+  LlamaBackendGuard& operator=(const LlamaBackendGuard&) = delete;
+  ~LlamaBackendGuard()
+  {
+    llama_backend_free();
+  }
 };
 
 void print_model_desc(const llama_model* model)
@@ -290,32 +307,28 @@ int main(int argc, char* argv[])
   // TODO: logger 是全局状态，"NOT thread safe"
   llama_log_set(log_callback, nullptr);
 
-  llama_backend_init();
+  const LlamaBackendGuard backend_guard {};
 
   // 初始化模型配置和实例
   auto model_params {llama_model_default_params()};
   model_params.n_gpu_layers = config.ngl;
 
-  auto* model {llama_model_load_from_file(config.model_path.c_str(), model_params)};
+  const llama_model_ptr model_ptr {llama_model_load_from_file(config.model_path.c_str(), model_params)};
+  auto* model {model_ptr.get()};
   if (model == nullptr) {
     std::cerr << __func__ << ": error: unable to load model\n";
-    llama_backend_free();
     return 1;
   }
   print_model_desc(model);
 
   if (llama_model_has_encoder(model)) {
     std::cerr << __func__ << ": error: 不支持有 encoder 的模型\n";
-    llama_model_free(model);
-    llama_backend_free();
     return 1;
   }
 
   // 应用聊天模板
   auto prompt_opt {apply_chat_template(model, config.prompt)};
   if (!prompt_opt) {
-    llama_model_free(model);
-    llama_backend_free();
     return 1;
   }
   const std::string prompt {*prompt_opt};
@@ -324,15 +337,11 @@ int main(int argc, char* argv[])
   const auto* vocab {llama_model_get_vocab(model)};
   const auto tokenize_result {tokenize(vocab, prompt)};
   if (!tokenize_result) {
-    llama_model_free(model);
-    llama_backend_free();
     return 1;
   }
   const std::vector<llama_token>& prompt_tokens {*tokenize_result};
   if (prompt_tokens.empty()) {
     std::cerr << __func__ << ": error: tokenize 结果为空\n";
-    llama_model_free(model);
-    llama_backend_free();
     return 1;
   }
   // tokenize 保证了 prompt_tokens 长度小于等于 INT32_MAX
@@ -341,8 +350,6 @@ int main(int argc, char* argv[])
   // 打印 prompt
   const auto rec_prompt {detokenize(vocab, prompt_tokens)};
   if (!rec_prompt) {
-    llama_model_free(model);
-    llama_backend_free();
     return 1;
   }
   std::cerr << "prompt: " << *rec_prompt << "\n";
@@ -356,15 +363,12 @@ int main(int argc, char* argv[])
   const int n_ctx_train {llama_model_n_ctx_train(model)};
   if (n_prompt > n_ctx_train - config.n_predict + 1) {
     std::cerr << __func__ << ": error: 上下文长度超出模型训练时的上下文长度 " << n_ctx_train << "\n";
-    llama_model_free(model);
-    llama_backend_free();
     return 1;
   }
   ctx_params.n_ctx = static_cast<uint32_t>(n_prompt + config.n_predict - 1);
-  auto* ctx {llama_init_from_model(model, ctx_params)};
+  const llama_context_ptr ctx_ptr {llama_init_from_model(model, ctx_params)};
+  auto* ctx {ctx_ptr.get()};
   if (ctx == nullptr) {
-    llama_model_free(model);
-    llama_backend_free();
     std::cerr << __func__ << ": error: 运行时实例创建失败\n";
     return 1;
   }
@@ -372,7 +376,8 @@ int main(int argc, char* argv[])
   // 初始化采样器
   auto sparams {llama_sampler_chain_default_params()};
   sparams.no_perf = false;
-  auto* smpl {llama_sampler_chain_init(sparams)};
+  const llama_sampler_ptr smpl_ptr {llama_sampler_chain_init(sparams)};
+  auto* smpl {smpl_ptr.get()};
   const int32_t n_vacal = llama_vocab_n_tokens(vocab);
   llama_sampler_chain_add(smpl, llama_sampler_init_penalties(n_vacal, 64, 1.05f, 0.0f, 0.0f));
   llama_sampler_chain_add(smpl, llama_sampler_init_min_p(0.05f, 1));
@@ -380,21 +385,13 @@ int main(int argc, char* argv[])
   llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
   // 准备第一个 batch 输入
-  llama_batch_ext* batch {llama_batch_ext_init(ctx)};
+  const llama_batch_ext_ptr batch_ptr {llama_batch_ext_init(ctx)};
+  auto* batch {batch_ptr.get()};
   if (batch == nullptr) {
     std::cerr << __func__ << ": error: batch 无效\n";
-    llama_sampler_free(smpl);
-    llama_free(ctx);
-    llama_model_free(model);
-    llama_backend_free();
     return 1;
   }
   if (!batch_set_tokens(batch, prompt_tokens, 0)) {
-    llama_batch_ext_free(batch);
-    llama_sampler_free(smpl);
-    llama_free(ctx);
-    llama_model_free(model);
-    llama_backend_free();
     return 1;
   }
 
@@ -405,11 +402,6 @@ int main(int argc, char* argv[])
     const int32_t ret {llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)};
     if (ret != 0) {
       std::cerr << __func__ << ": error: 推理失败，ret =" << ret << "\n";
-      llama_batch_ext_free(batch);
-      llama_sampler_free(smpl);
-      llama_free(ctx);
-      llama_model_free(model);
-      llama_backend_free();
       return 1;
     }
     n_pos += n_tokens;
@@ -420,22 +412,12 @@ int main(int argc, char* argv[])
     }
     auto res = token_to_piece(vocab, new_token_id);
     if (!res) {
-      llama_batch_ext_free(batch);
-      llama_sampler_free(smpl);
-      llama_free(ctx);
-      llama_model_free(model);
-      llama_backend_free();
       return 1;
     }
     // flush 的时间成本和模型 token 耗时相比可以忽略
     std::cout << *res << std::flush;
 
     if (!batch_set_tokens(batch, {&new_token_id, 1}, n_pos)) {
-      llama_batch_ext_free(batch);
-      llama_sampler_free(smpl);
-      llama_free(ctx);
-      llama_model_free(model);
-      llama_backend_free();
       return 1;
     }
     n_tokens = 1;
@@ -443,10 +425,5 @@ int main(int argc, char* argv[])
 
   std::cout << "\n";
 
-  llama_batch_ext_free(batch);
-  llama_sampler_free(smpl);
-  llama_free(ctx);
-  llama_model_free(model);
-  llama_backend_free();
   return 0;
 }
