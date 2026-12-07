@@ -27,9 +27,9 @@ namespace
 {
 struct Config {
   std::string model_path {};
-  std::string prompt {"你好"};
   int ngl {99};
   int n_predict {32};
+  int n_ctx {2048};
 };
 
 void log_callback(enum ggml_log_level level, const char* text, void* /* user_data */)
@@ -49,7 +49,7 @@ void log_callback(enum ggml_log_level level, const char* text, void* /* user_dat
 void print_usage(char** argv)
 {
   std::cerr << "\nexample usage:\n";
-  std::cerr << argv[0] << "    -m model.gguf [-n n_predict] [-ngl n_gpu_layers] [-p prompt]\n\n";
+  std::cerr << argv[0] << "    -m model.gguf [-n n_predict] [-c n_ctx] [-ngl n_gpu_layers]\n\n";
 }
 
 std::optional<int32_t> string_to_int(std::string_view s)
@@ -106,6 +106,21 @@ std::optional<Config> parse_args(int argc, char* argv[])
         print_usage(argv);
         return std::nullopt;
       }
+    } else if (arg == "-c") {
+      if (i + 1 < argc) {
+        auto c_opt {string_to_int(argv[++i])};
+        if (!c_opt) {
+          return std::nullopt;
+        }
+        if (*c_opt <= 0) {
+          std::cerr << __func__ << ": error: c 只接受正整数\n";
+          return std::nullopt;
+        }
+        config.n_ctx = *c_opt;
+      } else {
+        print_usage(argv);
+        return std::nullopt;
+      }
     } else if (arg == "-ngl") {
       if (i + 1 < argc) {
         auto ngl_opt {string_to_int(argv[++i])};
@@ -121,13 +136,6 @@ std::optional<Config> parse_args(int argc, char* argv[])
         print_usage(argv);
         return std::nullopt;
       }
-    } else if (arg == "-p") {
-      if (i + 1 < argc) {
-        config.prompt = argv[++i];
-      } else {
-        print_usage(argv);
-        return std::nullopt;
-      }
     } else {
       print_usage(argv);
       return std::nullopt;
@@ -138,6 +146,86 @@ std::optional<Config> parse_args(int argc, char* argv[])
     return std::nullopt;
   }
   return config;
+}
+
+bool inference(const std::string& prompt, llama_context* ctx, llama_sampler* smpl, llama_batch_ext* batch,
+               const int n_predict)
+{
+  // 应用聊天模板
+  const llama_model* model {llama_get_model(ctx)};
+  auto prompt_opt {lw::apply_chat_template(model, prompt)};
+  if (!prompt_opt) {
+    return false;
+  }
+  const std::string prompt_tpl {*prompt_opt};
+
+  // 分词
+  const auto* vocab {llama_model_get_vocab(model)};
+  const auto tokenize_result {lw::tokenize(vocab, prompt_tpl)};
+  if (!tokenize_result) {
+    return false;
+  }
+  const std::vector<llama_token>& prompt_tpl_tokens {*tokenize_result};
+  if (prompt_tpl_tokens.empty()) {
+    std::cerr << __func__ << ": error: tokenize 结果为空\n";
+    return false;
+  }
+  const int n_prompt_tpl {static_cast<int>(prompt_tpl_tokens.size())};
+
+  if (static_cast<uint32_t>(n_prompt_tpl + n_predict) > llama_n_ctx(ctx)) {
+    std::cerr << __func__ << ": error: prompt + 生成长度超出上下文：" << n_prompt_tpl << " + " << n_predict << " > "
+              << llama_n_ctx(ctx) << "\n";
+    return false;
+  }
+  if (static_cast<uint32_t>(n_prompt_tpl) > llama_n_batch(ctx)) {
+    std::cerr << __func__ << ": error: prompt 超出 batch 上限：" << n_prompt_tpl << " > " << llama_n_batch(ctx) << "\n";
+    return false;
+  }
+
+  // 打印 prompt
+  const auto rec_prompt {lw::detokenize(vocab, prompt_tpl_tokens)};
+  if (!rec_prompt) {
+    return false;
+  }
+  std::cerr << "prompt: " << *rec_prompt << "\n";
+
+  // 清理 ctx mem cache 并 reset sampler
+  llama_memory_clear(llama_get_memory(ctx), true);
+  llama_sampler_reset(smpl);
+
+  // prefill
+  if (!lw::batch_set_tokens(batch, prompt_tpl_tokens, 0)) {
+    return false;
+  }
+
+  // 循环输出 token
+  int32_t n_tokens {n_prompt_tpl}; // 本次循环要处理的 token 数量，第一轮处理 prompt
+  for (int32_t n_pos = 0; n_pos + n_tokens < n_prompt_tpl + n_predict;) {
+    const int32_t ret {llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)};
+    if (ret != 0) {
+      std::cerr << __func__ << ": error: 推理失败，ret =" << ret << "\n";
+      return false;
+    }
+    n_pos += n_tokens;
+
+    const llama_token new_token_id = llama_sampler_sample(smpl, ctx, -1);
+    if (llama_vocab_is_eog(vocab, new_token_id)) {
+      break;
+    }
+    auto res = lw::token_to_piece(vocab, new_token_id);
+    if (!res) {
+      return false;
+    }
+    // flush 的时间成本和模型 token 耗时相比可以忽略
+    std::cout << *res << std::flush;
+
+    if (!lw::batch_set_tokens(batch, {&new_token_id, 1}, n_pos)) {
+      return false;
+    }
+    n_tokens = 1;
+  }
+  std::cout << "\n";
+  return true;
 }
 } // namespace
 
@@ -178,46 +266,17 @@ int main(int argc, char* argv[])
     return 1;
   }
 
-  // 应用聊天模板
-  auto prompt_opt {lw::apply_chat_template(model, config.prompt)};
-  if (!prompt_opt) {
-    return 1;
-  }
-  const std::string prompt {*prompt_opt};
-
-  // 分词
-  const auto* vocab {llama_model_get_vocab(model)};
-  const auto tokenize_result {lw::tokenize(vocab, prompt)};
-  if (!tokenize_result) {
-    return 1;
-  }
-  const std::vector<llama_token>& prompt_tokens {*tokenize_result};
-  if (prompt_tokens.empty()) {
-    std::cerr << __func__ << ": error: tokenize 结果为空\n";
-    return 1;
-  }
-  // tokenize 保证了 prompt_tokens 长度小于等于 INT32_MAX
-  const int n_prompt {static_cast<int>(prompt_tokens.size())};
-
-  // 打印 prompt
-  const auto rec_prompt {lw::detokenize(vocab, prompt_tokens)};
-  if (!rec_prompt) {
-    return 1;
-  }
-  std::cerr << "prompt: " << *rec_prompt << "\n";
-
   // 初始化运行时配置和实例
   auto ctx_params {llama_context_default_params()};
-  // TODO: 后续不应该让单次 prompt 长度动态决定 batch 大小
-  ctx_params.n_batch = static_cast<uint32_t>(n_prompt);
+  // TODO: 实现 prompt 分块后 n_batch 改为独立参数
+  ctx_params.n_batch = static_cast<uint32_t>(config.n_ctx);
   ctx_params.no_perf = false;
-  // 最后一个 token 不送回上下文
   const int n_ctx_train {llama_model_n_ctx_train(model)};
-  if (n_prompt > n_ctx_train - config.n_predict + 1) {
+  ctx_params.n_ctx = static_cast<uint32_t>(config.n_ctx);
+  if (config.n_ctx > n_ctx_train) {
     std::cerr << __func__ << ": error: 上下文长度超出模型训练时的上下文长度 " << n_ctx_train << "\n";
     return 1;
   }
-  ctx_params.n_ctx = static_cast<uint32_t>(n_prompt + config.n_predict - 1);
   const llama_context_ptr ctx_ptr {llama_init_from_model(model, ctx_params)};
   auto* ctx {ctx_ptr.get()};
   if (ctx == nullptr) {
@@ -230,50 +289,28 @@ int main(int argc, char* argv[])
   sparams.no_perf = false;
   const llama_sampler_ptr smpl_ptr {llama_sampler_chain_init(sparams)};
   auto* smpl {smpl_ptr.get()};
-  const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+  const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
   llama_sampler_chain_add(smpl, llama_sampler_init_penalties(n_vocab, 64, 1.05f, 0.0f, 0.0f));
   llama_sampler_chain_add(smpl, llama_sampler_init_min_p(0.05f, 1));
   llama_sampler_chain_add(smpl, llama_sampler_init_temp(0.8f));
-  llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+  llama_sampler_chain_add(smpl, llama_sampler_init_dist(42));
 
-  // 准备第一个 batch 输入
+  // 初始化batch
   const llama_batch_ext_ptr batch_ptr {llama_batch_ext_init(ctx)};
   auto* batch {batch_ptr.get()};
   if (batch == nullptr) {
     std::cerr << __func__ << ": error: batch 无效\n";
     return 1;
   }
-  if (!lw::batch_set_tokens(batch, prompt_tokens, 0)) {
-    return 1;
+
+  std::string line {};
+  std::cout << "> ";
+  while (std::getline(std::cin, line)) { // 用户按 Ctrl-D（EOF）时退出循环
+    if (!line.empty()) {
+      inference(line, ctx, smpl, batch, config.n_predict);
+    }
+    std::cout << "> ";
   }
-
-  // 循环输出 token
-  int32_t n_tokens {n_prompt}; // 本次循环要处理的 token 数量，第一轮处理 prompt
-  for (int32_t n_pos = 0; n_pos + n_tokens < n_prompt + config.n_predict;) {
-    const int32_t ret {llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)};
-    if (ret != 0) {
-      std::cerr << __func__ << ": error: 推理失败，ret =" << ret << "\n";
-      return 1;
-    }
-    n_pos += n_tokens;
-
-    const llama_token new_token_id = llama_sampler_sample(smpl, ctx, -1);
-    if (llama_vocab_is_eog(vocab, new_token_id)) {
-      break;
-    }
-    auto res = lw::token_to_piece(vocab, new_token_id);
-    if (!res) {
-      return 1;
-    }
-    // flush 的时间成本和模型 token 耗时相比可以忽略
-    std::cout << *res << std::flush;
-
-    if (!lw::batch_set_tokens(batch, {&new_token_id, 1}, n_pos)) {
-      return 1;
-    }
-    n_tokens = 1;
-  }
-  std::cout << "\n";
 
   return 0;
 }
